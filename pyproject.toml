@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "syzypy"
+description = "Fit secondary eclipses of exoplanets, with linear baselines"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{name = "Matthew Hooton"}]
+keywords = ["astronomy", "exoplanets", "eclipses", "photometry"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Astronomy",
+]
+dynamic = ["version"]
+dependencies = ["numpy>=1.24", "matplotlib>=3.7"]
+
+[project.optional-dependencies]
+# batman imports distutils, which Python dropped in 3.12; setuptools supplies it
+test = ["pytest", "batman-package", "setuptools"]
+
+[project.urls]
+Repository = "https://github.com/mhooton/syzypy"
+Issues = "https://github.com/mhooton/syzypy/issues"
+
+[tool.setuptools]
+packages = ["syzypy"]
+
+[tool.setuptools.dynamic]
+version = {attr = "syzypy.__version__"}
