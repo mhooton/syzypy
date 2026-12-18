@@ -33,7 +33,9 @@ def _number(value, name):
 
 
 def _show(value):
-    return f"{value:.6g}"
+    """The shortest text that reads back as exactly ``value``."""
+    text = repr(float(value))
+    return text[:-2] if text.endswith(".0") and "e" not in text else text
 
 
 class Prior:

@@ -31,6 +31,12 @@ _REQUIRED = ["t0", "period", "rp_rs", "b", "a_rs"]
 _OUTSIDE_TOLERANCE = 1e-3
 
 
+def _round_scale(level):
+    """The power of ten nearest a light curve's median flux, so that default
+    priors read as round numbers."""
+    return 10.0 ** round(math.log10(abs(level)))
+
+
 class Entry:
     """One named parameter of a fit, with its prior and who uses it."""
 
@@ -202,8 +208,8 @@ class Fit:
                 key = keys[parameter]
                 if key is None and parameter == "sigma":
                     key = f"sigma_{lc.name}"
-                    self._add(key, parameter, LogUniform(1e-6 * abs(lc.level),
-                                                         0.1 * abs(lc.level)),
+                    scale = _round_scale(lc.level)
+                    self._add(key, parameter, LogUniform(1e-6 * scale, 0.1 * scale),
                               default=True)
                 elif key is None and parameter == "dt_ecl":
                     key = "dt_ecl"
@@ -270,8 +276,9 @@ class Fit:
             key = f"{lc.name}:{term}"
             prior = weights.get(key)
             if prior is None:
-                prior = (Normal(lc.level, 0.1 * abs(lc.level)) if term == "constant"
-                         else Normal(0.0, 0.01 * abs(lc.level)))
+                scale = _round_scale(lc.level)
+                prior = (Normal(lc.level, 0.1 * scale) if term == "constant"
+                         else Normal(0.0, 0.01 * scale))
                 defaults.add(term)
             elif not isinstance(prior, Normal):
                 raise ValueError(

@@ -6,6 +6,7 @@ import math
 import numpy as np
 
 from .model import PARAMETERS
+from .priors import Normal
 
 __all__ = ["format_value", "light_curve_table", "fit_html", "result_html"]
 
@@ -45,9 +46,9 @@ def format_value(value, plus, minus, html_output=False):
     elif abs(plus - minus) <= 0.1 * max(plus, minus):
         text = f"{num(value)} ± {num(0.5 * (plus + minus))}"
     elif html_output:
-        text = (f"{num(value)}<sup>+{num(plus)}</sup>"
-                f"<sub style='margin-left:-{len(num(plus)) * 0.55:.1f}em'>"
-                f"−{num(minus)}</sub>")
+        text = (f"{num(value)}<span style='display:inline-block;"
+                f"vertical-align:middle;font-size:0.75em;line-height:1.05;"
+                f"margin-left:0.15em'>+{num(plus)}<br>−{num(minus)}</span>")
     else:
         text = f"{num(value)} +{num(plus)} / −{num(minus)}"
     if power:
@@ -94,7 +95,7 @@ def light_curve_table(light_curves, coverage=None):
     header = ["Light curve", "Band", "Points", "Starts", "Lasts", "Baseline"]
     if coverage is not None:
         header.insert(5, "Covers")
-    return _table(header, rows)
+    return _ascii(_table(header, rows))
 
 
 def _prior_text(entry):
@@ -111,6 +112,12 @@ def _meaning(kind):
     meaning, unit = PARAMETERS[kind][:2]
     return meaning + (f" ({unit})" if unit and unit != "flux" else
                       " (flux units)" if unit == "flux" else "")
+
+
+def _ascii(text):
+    """Non-ASCII characters as HTML entities, so the page reads correctly
+    whatever character set the notebook or browser assumes."""
+    return text.encode("ascii", "xmlcharrefreplace").decode("ascii")
 
 
 def fit_html(fit):
@@ -136,21 +143,23 @@ def fit_html(fit):
             default = (f" <span style='{_QUIET}'>(default)</span>"
                        if term in part.default_weights else "")
             rows.append([f"<code>{_esc(part.lc.name)}:{_esc(term)}</code>",
-                         f"<code>Normal({mean:.6g}, {sd:.6g})</code>{default}"])
-    parts += [_title("Baseline weights, integrated over"),
-              _table(["Term", "Prior"], rows)]
+                         f"<code>{_esc(repr(Normal(mean, sd)))}</code>{default}"])
+    opened = " open" if len(rows) <= 6 else ""
+    parts.append(f"<details{opened}><summary style='cursor:pointer;font-weight:600'>"
+                 f"Baseline weights, integrated over ({len(rows)} terms)</summary>"
+                 + _table(["Term", "Prior"], rows) + "</details>")
     notes = []
     if "r_star" not in fit.entries and any(e for _, e in fit._coverage.values()):
         notes.append("The light-travel delay across the orbit is left out; give "
                      "<code>r_star</code> to include it.")
     if any(term != "constant" for part in fit._parts
            for term in part.default_weights):
-        notes.append("Default weight priors allow a change of 1% of the median "
-                     "flux per standard deviation of each regressor, or across "
-                     "half the light curve for time. They affect the evidence.")
+        notes.append("Default weight priors allow changes of about 1% of the "
+                     "flux per standard deviation of a regressor, or across half "
+                     "the light curve for time. Their widths affect ln Z.")
     parts += [f"<div style='{_NOTE}{_QUIET}'>{n}</div>" for n in notes]
     parts.append("</div>")
-    return "".join(parts)
+    return _ascii("".join(parts))
 
 
 def result_html(result):
@@ -211,7 +220,7 @@ def result_html(result):
     parts += [f"<div style='{_NOTE}{_QUIET if i == len(notes) - 1 else ''}'>{n}</div>"
               for i, n in enumerate(notes)]
     parts.append("</div>")
-    return "".join(parts)
+    return _ascii("".join(parts))
 
 
 def _display_meaning(kind):

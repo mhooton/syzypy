@@ -16,7 +16,7 @@ def test_sorts_by_time_and_keeps_regressors_aligned():
     np.testing.assert_array_equal(lc.regressors["airmass"], airmass)
     assert lc.terms == ["constant", "time", "time^2", "airmass"]
     assert lc.matrix.shape == (50, 4)
-    assert "night1" in repr(lc)
+    assert "night1" in repr(lc) and "airmass" in lc._repr_html_()
 
 
 @pytest.mark.parametrize("kwargs, message", [
