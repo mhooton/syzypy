@@ -1,10 +1,14 @@
-"""syzypy: fit secondary eclipses of exoplanets, with linear baselines."""
+"""syzypy: fit transits and secondary eclipses of exoplanets."""
 
-from .fit import EclipseResult, fit_eclipse
-from .model import eclipse_flux, visible_fraction
-from .simulate import simulated_eclipse
+__version__ = "0.1.0.dev0"
 
-__version__ = "0.0.1"
+from .data import LightCurve
+from .fit import Fit
+from .model import light_curve_model
+from .priors import Fixed, LogUniform, Normal, TruncNormal, Uniform
+from .results import Result
+from .simulate import PLANET, simulated_eclipse, simulated_light_curve
 
-__all__ = ["fit_eclipse", "EclipseResult", "eclipse_flux", "visible_fraction",
-           "simulated_eclipse"]
+__all__ = ["LightCurve", "Fit", "Result", "light_curve_model",
+           "Fixed", "Uniform", "Normal", "TruncNormal", "LogUniform",
+           "PLANET", "simulated_eclipse", "simulated_light_curve"]

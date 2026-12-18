@@ -1,11 +1,23 @@
-"""Plots of a fit. matplotlib only."""
+"""Figures: the data, the fit, the posterior and the noise. matplotlib only."""
+
+import math
 
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.ndimage import gaussian_filter
 
-__all__ = ["plot_result"]
+from .model import Curve
+from .results import binned_scatter
 
-_POINTS, _BINS, _MODEL = "0.75", "0.15", "#2a78d6"
+__all__ = ["plot_light_curve", "plot_fit", "plot_corner", "plot_noise"]
+
+_POINTS, _BINS, _MODEL = "0.72", "0.15", "#2a78d6"
+_COLUMNS = 3
+
+
+def _tidy(ax):
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.tick_params(direction="out", length=3)
 
 
 def _binned(x, y, y_err, n_bins):
@@ -20,34 +32,200 @@ def _binned(x, y, y_err, n_bins):
     return centre, mean, 1.0 / np.sqrt(total[used])
 
 
-def plot_result(result, n_bins=25):
-    """Three panels: the data, the eclipse alone, and the residuals."""
-    order = np.argsort(result.time)
-    hours = 24.0 * (result.time - result.t_eclipse)[order]
-    eclipse = result.depth * result.visible
-    panels = [
-        ("Flux", result.flux, result.model, result.flux_err),
-        ("Flux / baseline − 1\n(ppm)",
-         1e6 * (result.flux / result.baseline - 1.0), 1e6 * eclipse,
-         1e6 * result.flux_err / np.abs(result.baseline)),
-        ("Residuals\n(ppm)", 1e6 * result.residuals / np.abs(result.baseline),
-         np.zeros(hours.size), 1e6 * result.flux_err / np.abs(result.baseline)),
-    ]
+def _offset(time):
+    return math.floor(time.min())
 
-    fig, axes = plt.subplots(3, 1, figsize=(7.5, 8.0), sharex=True,
-                             height_ratios=[3, 3, 2], layout="constrained")
-    for ax, (label, data, model, error) in zip(axes, panels):
-        ax.plot(hours, data[order], "o", ms=3, color=_POINTS, mec="none",
-                label="Data")
-        centre, mean, mean_err = _binned(hours, data[order], error[order], n_bins)
-        ax.errorbar(centre, mean, mean_err, fmt="o", ms=5, lw=1.2, color=_BINS,
-                    label="Binned data", zorder=3)
-        ax.plot(hours, model[order], color=_MODEL, lw=2, label="Model", zorder=4)
-        ax.set_ylabel(label)
-        ax.spines[["top", "right"]].set_visible(False)
+
+def plot_light_curve(lc):
+    """The flux and each regressor against time, before any fit."""
+    rows = 1 + len(lc.regressors)
+    fig, axes = plt.subplots(rows, 1, figsize=(7.0, 2.2 + 1.3 * rows),
+                             sharex=True, squeeze=False, layout="constrained",
+                             height_ratios=[2.5] + [1] * (rows - 1))
+    axes = axes[:, 0]
+    start = _offset(lc.time)
+    x = lc.time - start
+    axes[0].errorbar(x, lc.flux, lc.flux_err, fmt="o", ms=2.5, color=_POINTS,
+                     ecolor=_POINTS, elinewidth=0.6, mec="none")
+    axes[0].set_ylabel("Flux")
     axes[0].ticklabel_format(axis="y", useOffset=False)
-    axes[-1].set_xlabel("Hours from mid-eclipse")
+    axes[0].set_title(lc.name + (f" ({lc.band})" if lc.band else ""), loc="left",
+                      fontsize="medium")
+    for ax, (name, values) in zip(axes[1:], lc.regressors.items()):
+        ax.plot(x, values, "-", color=_BINS, lw=1)
+        ax.set_ylabel(name)
+    for ax in axes:
+        _tidy(ax)
+    axes[-1].set_xlabel(f"BJD_TDB − {start}")
+    fig.align_ylabels(axes)
+    return fig
+
+
+def _reference_time(curve_fit):
+    """Mid-eclipse or mid-transit, whichever the light curve covers."""
+    a = curve_fit.arguments
+    if curve_fit.eclipse and not curve_fit.transit:
+        return curve_fit.eclipse_time, "Hours from mid-eclipse"
+    if curve_fit.transit and not curve_fit.eclipse:
+        n = curve_fit.curve.transit_epoch
+        t = a["t0"] + n * a["period"] + 0.5 * n**2 * a["dP_dN"]
+        return t, "Hours from mid-transit"
+    start = _offset(curve_fit.light_curve.time)
+    return start, f"Hours from BJD_TDB {start}"
+
+
+def _smooth_model(curve_fit):
+    """The transit or eclipse on a fine grid of times, for drawing."""
+    lc, old = curve_fit.light_curve, curve_fit.curve
+    count = int(min(20000, max(2000, 1440.0 * np.ptp(lc.time))))
+    grid = np.linspace(lc.time.min(), lc.time.max(), count)
+    start = dict(curve_fit.arguments)
+    start.setdefault("q1", 0.3), start.setdefault("q2", 0.3)
+    curve = Curve(grid, transit_epoch=old.transit_epoch,
+                  eclipse_epoch=old.eclipse_epoch, transit=old.transit,
+                  eclipse=old.eclipse, start=start)
+    return grid, curve(**curve_fit.arguments)
+
+
+def _fit_panels(fig, curve_fit, n_bins):
+    lc = curve_fit.light_curve
+    centre, label = _reference_time(curve_fit)
+    hours = 24.0 * (lc.time - centre)
+    grid, smooth = _smooth_model(curve_fit)
+    grid_hours = 24.0 * (grid - centre)
+    scale = np.abs(curve_fit.baseline)
+    error = np.sqrt(curve_fit.variance) / scale
+    panels = [
+        ("Flux", lc.flux, (hours, curve_fit.model), np.sqrt(curve_fit.variance)),
+        ("Flux / baseline − 1 (ppm)", 1e6 * (lc.flux / curve_fit.baseline - 1.0),
+         (grid_hours, 1e6 * (smooth - 1.0)), 1e6 * error),
+        ("Residuals (ppm)", 1e6 * curve_fit.residuals / scale,
+         (grid_hours[[0, -1]], np.zeros(2)), 1e6 * error),
+    ]
+    axes = fig.subplots(3, 1, sharex=True, height_ratios=[3, 3, 2])
+    for ax, (ylabel, data, (mx, my), err) in zip(axes, panels):
+        ax.plot(hours, data, "o", ms=2.5, color=_POINTS, mec="none", label="Data")
+        bx, by, be = _binned(hours, data, err, n_bins)
+        ax.errorbar(bx, by, be, fmt="o", ms=4, lw=1.1, color=_BINS,
+                    label="Binned", zorder=3)
+        ax.plot(mx, my, color=_MODEL, lw=1.8, label="Best fit", zorder=4)
+        ax.set_ylabel(ylabel)
+        _tidy(ax)
+    axes[0].ticklabel_format(axis="y", useOffset=False)
+    axes[0].set_title(lc.name + (f" ({lc.band})" if lc.band else ""), loc="left",
+                      fontsize="medium")
+    axes[-1].set_xlabel(label)
+    fig.align_ylabels(axes)
+    return axes
+
+
+def plot_fit(result, n_bins=30):
+    """For each light curve: data and best fit; the transit or eclipse alone,
+    after dividing by the baseline; and the residuals."""
+    curves = list(result.curves.values())
+    columns = min(len(curves), _COLUMNS)
+    rows = math.ceil(len(curves) / columns)
+    fig = plt.figure(figsize=(4.6 * columns, 6.8 * rows), layout="constrained")
+    subfigures = fig.subfigures(rows, columns, squeeze=False).ravel()
+    for subfigure, curve_fit in zip(subfigures, curves):
+        axes = _fit_panels(subfigure, curve_fit, n_bins)
+    for subfigure in subfigures[len(curves):]:
+        subfigure.set_visible(False)
     fig.legend(*axes[0].get_legend_handles_labels(), loc="outside upper center",
                ncols=3, frameon=False)
-    fig.align_ylabels(axes)
+    return fig
+
+
+def _label(result, key):
+    _, unit = result._scale(key)
+    return key + (f"\n({unit})" if unit else "")
+
+
+def plot_corner(result, keys=None):
+    """Posterior of each parameter on the diagonal, pairs below it. Values in
+    display units (ppm, minutes, ...)."""
+    from .display import format_value
+    keys = list(keys) if keys is not None else list(result.fit.free)
+    data = [result.samples[k] * result._scale(k)[0] for k in keys]
+    n = len(keys)
+    size = max(1.6, min(2.4, 9.0 / n))
+    fig, axes = plt.subplots(n, n, figsize=(size * n + 0.6, size * n + 0.4),
+                             squeeze=False, layout="constrained")
+    for i in range(n):
+        low, mid, high = np.percentile(data[i], [15.87, 50, 84.13])
+        for j in range(n):
+            ax = axes[i, j]
+            if j > i:
+                ax.set_visible(False)
+                continue
+            _tidy(ax)
+            if i == j:
+                ax.hist(data[i], bins=40, histtype="step", color=_BINS, lw=1.2)
+                for x, style in ((low, "--"), (mid, "-"), (high, "--")):
+                    ax.axvline(x, color=_MODEL, lw=1, ls=style)
+                ax.set_yticks([])
+                ax.spines["left"].set_visible(False)
+                ax.set_title(format_value(mid, high - mid, mid - low),
+                             fontsize="small")
+            else:
+                _contours(ax, data[j], data[i])
+                if j > 0:
+                    ax.set_yticklabels([])
+                else:
+                    ax.set_ylabel(_label(result, keys[i]), fontsize="small")
+            if i == n - 1:
+                ax.set_xlabel(_label(result, keys[j]), fontsize="small")
+            else:
+                ax.set_xticklabels([])
+            ax.tick_params(labelsize="x-small")
+            for label in ax.get_xticklabels():
+                label.set_rotation(40)
+                label.set_horizontalalignment("right")
+    return fig
+
+
+def _contours(ax, x, y, bins=30):
+    """Points and the contours holding 39% and 86% of the samples (the 1 and 2
+    sigma regions of a two-dimensional Gaussian), from a lightly smoothed
+    histogram."""
+    ax.plot(x, y, ".", ms=1.5, color=_POINTS, alpha=0.4, rasterized=True)
+    counts, xe, ye = np.histogram2d(x, y, bins=bins)
+    counts = gaussian_filter(counts, 1.0)
+    flat = np.sort(counts.ravel())[::-1]
+    cumulative = np.cumsum(flat) / flat.sum()
+    levels = [flat[min(np.searchsorted(cumulative, q), flat.size - 1)]
+              for q in (0.86, 0.39)]
+    if 0 < levels[0] < levels[1]:
+        xc, yc = 0.5 * (xe[1:] + xe[:-1]), 0.5 * (ye[1:] + ye[:-1])
+        ax.contour(xc, yc, counts.T, levels=levels, colors=[_MODEL],
+                   linewidths=[0.9, 1.3])
+
+
+def plot_noise(result):
+    """Scatter of the binned residuals against bin width, one panel per light
+    curve, with the 1/sqrt(N) fall of white noise for comparison. Bins hold
+    equal numbers of consecutive points; the widths assume the median cadence,
+    and the last width leaves eight bins."""
+    curves = list(result.curves.values())
+    columns = min(len(curves), _COLUMNS)
+    rows = math.ceil(len(curves) / columns)
+    fig, axes = plt.subplots(rows, columns, figsize=(4.0 * columns, 3.2 * rows),
+                             squeeze=False, layout="constrained")
+    for ax, c in zip(axes.ravel(), curves):
+        lc = c.light_curve
+        cadence = np.median(np.diff(lc.time)) * 1440.0
+        sizes = np.unique(np.geomspace(1, max(2, lc.size // 8), 16).round().astype(int))
+        measured, expected = binned_scatter(1e6 * c.residuals / c.baseline, sizes)
+        widths = sizes * cadence
+        ax.loglog(widths, measured, "o-", ms=3.5, lw=1.2, color=_BINS,
+                  label="Residuals")
+        ax.loglog(widths, expected, "--", lw=1.2, color=_MODEL,
+                  label="White noise")
+        ax.set_title(f"{lc.name}   β = {c.beta:.2f}", loc="left", fontsize="medium")
+        ax.set_xlabel("Bin width (minutes)")
+        ax.set_ylabel("Scatter (ppm)")
+        _tidy(ax)
+    for ax in axes.ravel()[len(curves):]:
+        ax.set_visible(False)
+    axes.ravel()[0].legend(frameon=False, fontsize="small")
     return fig

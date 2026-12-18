@@ -1,229 +1,402 @@
-"""Measure the depth of one secondary eclipse.
+"""Set up a fit to one or more light curves, and run it by nested sampling.
 
-The model is
+Every parameter is named in one dictionary of priors. A number fixes it; a
+prior from `syzypy.priors` makes it free. The names are
 
-    flux(t) = baseline(t) * (1 + depth * visible(t))
+    t0, period, dP_dN, rp_rs, b, a_rs, r_star        shared by every light curve
+    depth, dt_ecl, q1, q2, sigma                      can differ between them
 
-where ``visible`` is the fraction of the planet in view and ``baseline`` is a
-weighted sum of a constant, powers of time and any regressors. The shape and
-timing of the eclipse are held fixed; the depth and the baseline weights are
-fitted.
-
-For any one depth the model is linear in the baseline weights, so the best
-weights, and the integral of the likelihood over all possible weights, have
-exact formulae. That leaves a single unknown, the depth, whose probability
-distribution is worked out on a grid. Nothing is sampled at random, so the same
-data always give the same answer.
-
-Priors are flat in the depth and in the baseline weights. The depth may come
-out negative. A negative depth is unphysical, but forbidding it would push
-every weak or absent eclipse towards a false detection.
+A parameter of the second kind can be given for everything at once (``depth``),
+for one band (``depth_z``) or for one light curve (``depth_night1``); the most
+specific one present is used. Baseline weights are named
+``<light curve>:<term>`` and take normal priors only.
 """
 
-from dataclasses import dataclass, field
+import difflib
+import math
+import time as clock
 
 import numpy as np
 
-from .baseline import design_matrix
-from .model import planet_separation, visible_fraction
+from .data import LightCurve
+from .likelihood import baseline_loglike
+from .model import PARAMETERS, Curve, epochs_near, total_duration, transit_time
+from .priors import Fixed, LogUniform, Normal, as_prior
 
-__all__ = ["EclipseResult", "fit_eclipse"]
+__all__ = ["Fit"]
 
-_PPM = 1e6
-_GRID_POINTS = 241
-_GRID_HALF_WIDTH = 6.0   # in units of the depth's estimated uncertainty
+_SHARED = [name for name, spec in PARAMETERS.items() if not spec[4]]
+_PER_CURVE = [name for name, spec in PARAMETERS.items() if spec[4]]
+_REQUIRED = ["t0", "period", "rp_rs", "b", "a_rs"]
+_OUTSIDE_TOLERANCE = 1e-3
 
 
-@dataclass
-class EclipseResult:
-    """What `fit_eclipse` returns. Depths are planet-to-star flux ratios."""
+def _round_scale(level):
+    """The power of ten nearest a light curve's median flux, so that default
+    priors read as round numbers."""
+    return 10.0 ** round(math.log10(abs(level)))
 
-    depth: float              #: median of the depth's distribution
-    depth_lower: float        #: 16th percentile
-    depth_upper: float        #: 84th percentile
-    depth_grid: np.ndarray = field(repr=False)
-    depth_pdf: np.ndarray = field(repr=False)   #: normalised to unit area
-    coefficients: dict        #: baseline weights at the median depth
-    chi2: float               #: chi-squared at the median depth
-    dof: int                  #: data points minus fitted parameters
-    time: np.ndarray = field(repr=False)
-    flux: np.ndarray = field(repr=False)
-    flux_err: np.ndarray = field(repr=False)
-    visible: np.ndarray = field(repr=False)     #: fraction of the planet in view
-    baseline: np.ndarray = field(repr=False)    #: at the median depth
-    t_eclipse: float = field(repr=False)        #: the eclipse in these data
+
+class Entry:
+    """One named parameter of a fit, with its prior and who uses it."""
+
+    def __init__(self, key, kind, prior, default=False):
+        self.key, self.kind, self.prior, self.default = key, kind, prior, default
+        self.used_by = []
 
     @property
-    def depth_err(self):
-        """Half the width of the central 68% interval."""
-        return 0.5 * (self.depth_upper - self.depth_lower)
-
-    @property
-    def model(self):
-        """The fitted light curve, baseline included."""
-        return self.baseline * (1.0 + self.depth * self.visible)
-
-    @property
-    def residuals(self):
-        """Data minus model."""
-        return self.flux - self.model
-
-    def summary(self):
-        """The result in words, with a check on the error bars."""
-        up = (self.depth_upper - self.depth) * _PPM
-        down = (self.depth - self.depth_lower) * _PPM
-        lines = [
-            f"Eclipse depth: {self.depth * _PPM:.0f} (+{up:.0f} / -{down:.0f}) ppm",
-            f"Baseline: {', '.join(self.coefficients)}",
-            f"Data: {self.time.size} points, "
-            f"{np.count_nonzero(self.visible < 1.0)} of them in eclipse",
-            f"Chi-squared: {self.chi2:.1f} for {self.dof} degrees of freedom",
-        ]
-        # chi-squared has mean dof and standard deviation sqrt(2 dof)
-        if abs(self.chi2 - self.dof) > 3.0 * np.sqrt(2.0 * self.dof):
-            ratio = np.sqrt(self.chi2 / self.dof)
-            lines.append(
-                f"NOTE: the scatter about the model is {ratio:.2f} times what "
-                "the error bars predict. Either the error bars are wrong or "
-                "the model is missing something. The depth's uncertainty "
-                "above takes the error bars at face value.")
-        return "\n".join(lines)
-
-    def plot(self, n_bins=25):
-        """Draw the data, the eclipse and the residuals. Returns the figure."""
-        from .plots import plot_result
-        return plot_result(self, n_bins=n_bins)
+    def free(self):
+        return self.prior.free
 
 
-def _checked(time, flux, flux_err):
-    """The data as plain float arrays, or an error saying what is wrong."""
-    # dtype=float also converts the big-endian numbers found in FITS tables
-    time, flux, flux_err = (np.asarray(a, dtype=float)
-                            for a in (time, flux, flux_err))
-    if flux_err.ndim == 0:
-        flux_err = np.full(flux.shape, float(flux_err))
-    if time.ndim != 1 or not time.shape == flux.shape == flux_err.shape:
-        raise ValueError("time, flux and flux_err must be one-dimensional and "
-                         f"equally long; got shapes {time.shape}, {flux.shape} "
-                         f"and {flux_err.shape}")
-    for name, values in (("time", time), ("flux", flux), ("flux_err", flux_err)):
-        bad = np.count_nonzero(~np.isfinite(values))
-        if bad:
-            raise ValueError(f"{name} has {bad} NaN or infinite values; "
-                             "remove those points first")
-    if np.any(flux_err <= 0.0):
-        raise ValueError("every flux_err must be greater than zero")
-    return time, flux, flux_err
+class Part:
+    """What the likelihood needs for one light curve."""
+
+    def __init__(self, lc, curve, keys, weight_mean, weight_sd, defaults):
+        self.lc, self.curve, self.keys = lc, curve, keys
+        self.weight_mean, self.weight_sd = weight_mean, weight_sd
+        self.default_weights = defaults     # terms whose priors are defaults
+        self.variance = lc.flux_err**2
 
 
-def _solve_baseline(depth, columns, visible, flux):
-    """Best baseline weights for one depth, with the fit's log-probability.
-
-    ``columns`` and ``flux`` have already been divided by the error bars.
-    Returns the weights, chi-squared, and the log of the likelihood integrated
-    over every possible set of weights (up to a constant).
-    """
-    q, r = np.linalg.qr(columns * (1.0 + depth * visible)[:, None])
-    projection = q.T @ flux
-    weights = np.linalg.solve(r, projection)
-    chi2 = np.sum((flux - q @ projection) ** 2)
-    log_volume = -np.sum(np.log(np.abs(np.diag(r))))
-    return weights, chi2, -0.5 * chi2 + log_volume
-
-
-def _starting_point(columns, visible, flux):
-    """Estimate the depth and its uncertainty by a straight linear fit.
-
-    Treats the eclipse as a column added to the baseline instead of something
-    multiplying it, which is very nearly right for a shallow eclipse.
-    """
-    level = columns @ np.linalg.lstsq(columns, flux, rcond=None)[0]
-    full = np.column_stack([columns, visible * level])
-    size = np.sqrt(np.sum(full**2, axis=0))
-    singular = np.linalg.svd(full / size, compute_uv=False)
-    if singular[-1] < 1e-6 * singular[0]:
-        raise ValueError(
-            "the eclipse and the baseline terms cannot be told apart: at least "
-            "one is a combination of the others. Remove a regressor, or lower "
-            "time_order")
-    covariance = np.linalg.inv((full / size).T @ (full / size))
-    depth = (covariance @ ((full / size).T @ flux))[-1] / size[-1]
-    return depth, np.sqrt(covariance[-1, -1]) / size[-1]
-
-
-def _percentiles(grid, pdf, levels):
-    """Values of ``grid`` below which the given fractions of the area lie."""
-    steps = 0.5 * (pdf[1:] + pdf[:-1]) * np.diff(grid)
-    cumulative = np.concatenate([[0.0], np.cumsum(steps)])
-    return np.interp(levels, cumulative / cumulative[-1], grid)
-
-
-def fit_eclipse(time, flux, flux_err, *, t_eclipse, period, rp_rs, a_rs, inc,
-                regressors=None, time_order=0):
-    """Fit the depth of one secondary eclipse and a linear baseline.
+class Fit:
+    """A fit of transits and eclipses to one or more light curves.
 
     Parameters
     ----------
-    time, flux, flux_err : array
-        The light curve. ``flux`` needs no particular normalisation.
-        ``flux_err`` may be a single number.
-    t_eclipse : float
-        Time of mid-eclipse, in the same time system as ``time``. Any eclipse
-        of the planet will do; the one nearest the data is used.
-    period : float
-        Orbital period, in the same unit as ``time``.
-    rp_rs, a_rs, inc : float
-        Radius ratio Rp/R*, scaled orbital radius a/R* and inclination in
-        degrees, normally taken from the planet's transits.
-    regressors : dict or DataFrame, optional
-        Named arrays to include in the baseline, such as airmass, sky level or
-        position on the detector, one value per data point.
-    time_order : int, optional
-        Highest power of time in the baseline. The default, 0, is a constant.
+    light_curves : LightCurve or list of LightCurve
+    priors : dict
+        Parameter name to prior, or to a number to hold it fixed. See the
+        module's documentation for the names.
 
-    Returns
-    -------
-    EclipseResult
+    Displayed in a notebook, a Fit shows its light curves and every parameter
+    with its prior, so the set-up can be checked before `run`.
     """
-    time, flux, flux_err = _checked(time, flux, flux_err)
-    orbit = dict(t_eclipse=t_eclipse, period=period, a_rs=a_rs, inc=inc)
 
-    z, behind = planet_separation(time, **orbit)
-    if np.any(~behind & (z < 1.0 + rp_rs)):
-        raise ValueError("some of the data are taken during a transit, which "
-                         "this version does not model; remove them first")
-    visible = visible_fraction(time, rp_rs=rp_rs, **orbit)
-    if np.ptp(visible) == 0.0:
-        raise ValueError("the data need to cover times both in and out of "
-                         "eclipse; check t_eclipse and period")
+    def __init__(self, light_curves, priors):
+        if isinstance(light_curves, LightCurve):
+            light_curves = [light_curves]
+        self.light_curves = list(light_curves)
+        if not self.light_curves:
+            raise ValueError("give at least one light curve")
+        if not all(isinstance(lc, LightCurve) for lc in self.light_curves):
+            raise TypeError("light_curves must be LightCurve objects")
+        self._check_names()
+        given = {str(k): as_prior(v, str(k)) for k, v in dict(priors).items()}
+        weights = {k: v for k, v in given.items() if ":" in k}
+        params = {k: v for k, v in given.items() if ":" not in k}
+        self._check_keys(params)
+        self.entries = {}
+        self._keys = {}
+        self._resolve_shared(params)
+        self._resolve_per_curve(params)
+        self._check_limits()
+        self._check_unused(params)
+        self.free = [k for k, e in self.entries.items() if e.free]
+        self._fixed = {k: e.prior.value for k, e in self.entries.items()
+                       if not e.free}
+        self._transforms = [self.entries[k].prior.transform for k in self.free]
+        self._unit_keys = [k for k, e in self.entries.items()
+                           if e.kind in ("q1", "q2")]
+        self._sigma_keys = [k for k, e in self.entries.items() if e.kind == "sigma"]
+        self._parts = [self._part(lc, weights) for lc in self.light_curves]
+        unused = set(weights) - {f"{p.lc.name}:{t}" for p in self._parts
+                                 for t in p.lc.terms}
+        if unused:
+            raise ValueError(f"no light curve has the baseline term(s) "
+                             f"{sorted(unused)}; terms are named "
+                             f"<light curve>:<term>, for example "
+                             f"{self._parts[0].lc.name}:{self._parts[0].lc.terms[0]}")
+        if not self.free:
+            raise ValueError("every parameter is fixed, so there is nothing "
+                             "to fit")
 
-    matrix, names = design_matrix(time, regressors, time_order)
-    dof = time.size - len(names) - 1
-    if dof < 1:
-        raise ValueError(f"{time.size} data points are too few to fit "
-                         f"{len(names) + 1} parameters")
-    columns = matrix / flux_err[:, None]
-    scaled_flux = flux / flux_err
+    # -- setting up -------------------------------------------------------
 
-    centre, sigma = _starting_point(columns, visible, scaled_flux)
-    grid = centre + sigma * np.linspace(-_GRID_HALF_WIDTH, _GRID_HALF_WIDTH,
-                                        _GRID_POINTS)
-    log_pdf = np.array([_solve_baseline(depth, columns, visible, scaled_flux)[2]
-                        for depth in grid])
-    pdf = np.exp(log_pdf - log_pdf.max())
-    if max(pdf[0], pdf[-1]) > 1e-4:
-        raise RuntimeError("the depth's distribution runs off the edge of the "
-                           "grid, so its percentiles would be wrong; the data "
-                           "may be too noisy to constrain the depth")
-    pdf /= np.sum(0.5 * (pdf[1:] + pdf[:-1]) * np.diff(grid))
-    lower, median, upper = _percentiles(grid, pdf, [0.1587, 0.5, 0.8413])
+    def _check_names(self):
+        names = [lc.name for lc in self.light_curves]
+        repeated = sorted({n for n in names if names.count(n) > 1})
+        if repeated:
+            raise ValueError(f"light curve names must be different; "
+                             f"{repeated} appear more than once")
+        bands = {lc.band for lc in self.light_curves if lc.band}
+        clash = sorted(set(names) & bands)
+        if clash:
+            raise ValueError(f"{clash} is used both as a light curve's name and "
+                             "as a band, so a name such as depth_<that> would "
+                             "be ambiguous; rename one")
 
-    weights, chi2, _ = _solve_baseline(median, columns, visible, scaled_flux)
-    epoch = np.round((0.5 * (time.min() + time.max()) - t_eclipse) / period)
-    return EclipseResult(
-        depth=float(median), depth_lower=float(lower), depth_upper=float(upper),
-        depth_grid=grid, depth_pdf=pdf,
-        coefficients=dict(zip(names, weights.tolist())),
-        chi2=float(chi2), dof=dof,
-        time=time, flux=flux, flux_err=flux_err, visible=visible,
-        baseline=matrix @ weights, t_eclipse=float(t_eclipse + epoch * period))
+    def _candidates(self, parameter, lc):
+        keys = [f"{parameter}_{lc.name}"]
+        if lc.band:
+            keys.append(f"{parameter}_{lc.band}")
+        return keys + [parameter]
+
+    def _check_keys(self, params):
+        known = set(_SHARED)
+        for lc in self.light_curves:
+            for parameter in _PER_CURVE:
+                known.update(self._candidates(parameter, lc))
+        unknown = sorted(set(params) - known)
+        if unknown:
+            hints = []
+            for key in unknown:
+                close = difflib.get_close_matches(key, sorted(known), n=1)
+                hints.append(f"'{key}'" + (f" (did you mean '{close[0]}'?)"
+                                           if close else ""))
+            raise ValueError(
+                f"unknown parameter {', '.join(hints)}. The names are "
+                f"{', '.join(_SHARED)}; and {', '.join(_PER_CURVE)}, each "
+                "alone or followed by _<band> or _<light curve name>")
+
+    def _add(self, key, kind, prior, default=False):
+        if key not in self.entries:
+            self.entries[key] = Entry(key, kind, prior, default)
+        return self.entries[key]
+
+    def _resolve_shared(self, params):
+        missing = [k for k in _REQUIRED if k not in params]
+        if missing:
+            raise ValueError(f"these parameters need a prior or a value: "
+                             f"{', '.join(missing)}")
+        for key in _SHARED:
+            if key in params:
+                self._add(key, key, params[key])
+            elif key == "dP_dN":
+                self._add(key, key, Fixed(0.0), default=True)
+        centre = {k: e.prior.centre for k, e in self.entries.items()}
+        self._centre = centre
+        duration = float(total_duration(centre["period"], centre["rp_rs"],
+                                        centre["a_rs"], centre["b"]))
+        if not math.isfinite(duration):
+            raise ValueError("with the central values of b, rp_rs and a_rs the "
+                             "planet misses the star, so there is no transit "
+                             "or eclipse to fit")
+        self._duration = duration
+
+    def _resolve_per_curve(self, params):
+        self._coverage = {}
+        for lc in self.light_curves:
+            keys = {}
+            for parameter in _PER_CURVE:
+                key = next((k for k in self._candidates(parameter, lc)
+                            if k in params), None)
+                keys[parameter] = key
+            transit, eclipse = self._covers(lc, params, keys)
+            self._coverage[lc.name] = (transit, eclipse)
+            if not transit and not eclipse:
+                raise ValueError(
+                    f"light curve '{lc.name}' covers neither a transit nor an "
+                    "eclipse of the planet as t0 and period predict; check "
+                    "them, and that time and t0 use the same time system")
+            if transit and (keys["q1"] is None or keys["q2"] is None):
+                raise ValueError(
+                    f"light curve '{lc.name}' covers a transit, so it needs "
+                    f"limb darkening: give q1 and q2 (or q1_{lc.band or lc.name} "
+                    "and q2_...), or cut the transit out of the data")
+            if eclipse and keys["depth"] is None:
+                raise ValueError(
+                    f"light curve '{lc.name}' covers an eclipse, so it needs "
+                    f"an eclipse depth: give depth, depth_{lc.band or lc.name} "
+                    f"or depth_{lc.name}")
+            needed = {"depth": eclipse, "dt_ecl": eclipse, "q1": transit,
+                      "q2": transit, "sigma": True}
+            for parameter, used in needed.items():
+                if not used:
+                    keys[parameter] = None
+                    continue
+                key = keys[parameter]
+                if key is None and parameter == "sigma":
+                    key = f"sigma_{lc.name}"
+                    scale = _round_scale(lc.level)
+                    self._add(key, parameter, LogUniform(1e-6 * scale, 0.1 * scale),
+                              default=True)
+                elif key is None and parameter == "dt_ecl":
+                    key = "dt_ecl"
+                    self._add(key, parameter, Fixed(0.0), default=True)
+                else:
+                    self._add(key, parameter, params[key])
+                self.entries[key].used_by.append(lc.name)
+                keys[parameter] = key
+            self._keys[lc.name] = keys
+        if "r_star" in self.entries:
+            users = [lc.name for lc in self.light_curves
+                     if self._coverage[lc.name][1]]
+            self.entries["r_star"].used_by.extend(users)
+        for key in _SHARED:
+            if key in self.entries and key != "r_star":
+                self.entries[key].used_by.extend(lc.name for lc in self.light_curves)
+
+    def _covers(self, lc, params, keys):
+        """Whether ``lc`` holds part of a transit and of an eclipse, judged
+        with each prior's central value and allowing for its spread."""
+        c, e = self._centre, self.entries
+        n, m = epochs_near(lc.time, c["t0"], c["period"])
+        spread = lambda key: e[key].prior.spread if key in e else 0.0
+        half = 0.55 * self._duration
+
+        def near(epoch, extra_centre, extra_spread):
+            centre = transit_time(epoch, c["t0"], c["period"], c.get("dP_dN", 0.0))
+            centre += extra_centre
+            slack = 3.0 * (spread("t0") + abs(epoch) * spread("period")
+                           + 0.5 * epoch**2 * spread("dP_dN") + extra_spread)
+            period = c["period"] + epoch * c.get("dP_dN", 0.0)
+            offset = (lc.time - centre + 0.5 * period) % period - 0.5 * period
+            return bool(np.any(np.abs(offset) < half + slack))
+
+        dt_key = keys["dt_ecl"]
+        dt = params[dt_key] if dt_key else Fixed(0.0)
+        return near(n, 0.0, 0.0), near(m, dt.centre, dt.spread)
+
+    def _check_limits(self):
+        for key, entry in self.entries.items():
+            _, unit, lower, upper, _ = PARAMETERS[entry.kind]
+            outside = entry.prior.mass_outside(lower, upper)
+            if outside > _OUTSIDE_TOLERANCE:
+                limits = (f"at least {lower:g}" if upper == math.inf
+                          else f"between {lower:g} and {upper:g}")
+                raise ValueError(
+                    f"{key} must be {limits}, but {100 * outside:.1f}% of its "
+                    f"prior, {entry.prior!r}, lies outside that range. Use "
+                    "Uniform or TruncNormal to keep it inside")
+
+    def _check_unused(self, params):
+        unused = [k for k in params if k in self.entries
+                  and not self.entries[k].used_by]
+        unused += [k for k in params if k not in self.entries]
+        if unused:
+            raise ValueError(
+                f"{', '.join(sorted(set(unused)))} would not affect any light "
+                "curve: none of the light curves it applies to covers the "
+                "transit or eclipse it describes. Remove it")
+
+    def _part(self, lc, weights):
+        mean, sd, defaults = [], [], set()
+        for term in lc.terms:
+            key = f"{lc.name}:{term}"
+            prior = weights.get(key)
+            if prior is None:
+                scale = _round_scale(lc.level)
+                prior = (Normal(lc.level, 0.1 * scale) if term == "constant"
+                         else Normal(0.0, 0.01 * scale))
+                defaults.add(term)
+            elif not isinstance(prior, Normal):
+                raise ValueError(
+                    f"baseline weight {key} needs a Normal prior, so that it "
+                    f"can be integrated out exactly; got {prior!r}. To leave "
+                    "a term out, drop it from the light curve instead")
+            mean.append(prior.mean)
+            sd.append(prior.sd)
+        transit, eclipse = self._coverage[lc.name]
+        start = {k: e.prior.centre for k, e in self.entries.items()}
+        keys = self._keys[lc.name]
+        for parameter in ("q1", "q2"):
+            start[parameter] = start[keys[parameter]] if keys[parameter] else None
+        n, m = epochs_near(lc.time, start["t0"], start["period"])
+        curve = Curve(lc.time, transit_epoch=n, eclipse_epoch=m, transit=transit,
+                      eclipse=eclipse, start=start)
+        return Part(lc, curve, keys, np.array(mean), np.array(sd), defaults)
+
+    def weight_priors(self, lc):
+        """The normal priors on ``lc``'s baseline weights, by term."""
+        part = next(p for p in self._parts if p.lc is lc or p.lc.name == lc)
+        return {t: Normal(m, s) for t, m, s in
+                zip(part.lc.terms, part.weight_mean, part.weight_sd)}
+
+    # -- the sampler's two functions ----------------------------------------
+
+    def values(self, theta):
+        """Every parameter's value, from the free ones in the order of `free`."""
+        values = dict(self._fixed)
+        values.update(zip(self.free, theta))
+        return values
+
+    def prior_transform(self, u):
+        return np.array([f(x) for f, x in zip(self._transforms, u)])
+
+    def curve_arguments(self, values, part):
+        """The model's arguments for one light curve."""
+        keys = part.keys
+        out = {k: values[k] for k in ("t0", "period", "rp_rs", "b", "a_rs")}
+        out["dP_dN"] = values.get("dP_dN", 0.0)
+        out["r_star"] = values.get("r_star")
+        for parameter in ("depth", "dt_ecl", "q1", "q2"):
+            if keys[parameter]:
+                out[parameter] = values[keys[parameter]]
+        return out
+
+    def _possible(self, v):
+        if not (0.0 < v["rp_rs"] < 1.0 and v["a_rs"] > 1.0
+                and 0.0 <= v["b"] < v["a_rs"] and v["period"] > 0.0):
+            return False
+        if v.get("r_star", 1.0) <= 0.0:
+            return False
+        if any(not 0.0 <= v[k] <= 1.0 for k in self._unit_keys):
+            return False
+        return all(v[k] >= 0.0 for k in self._sigma_keys)
+
+    def log_likelihood(self, theta):
+        v = self.values(theta)
+        if not self._possible(v):
+            return -np.inf
+        total = 0.0
+        for part in self._parts:
+            model = part.curve(**self.curve_arguments(v, part))
+            variance = part.variance + v[part.keys["sigma"]] ** 2
+            total += baseline_loglike(model, part.lc.matrix, part.lc.flux,
+                                      variance, part.weight_mean, part.weight_sd)
+        return total
+
+    # -- running --------------------------------------------------------------
+
+    def run(self, *, live_points=500, dlogz=0.1, seed=1, progress=False,
+            **options):
+        """Sample the posterior with dynesty's nested sampler.
+
+        Parameters
+        ----------
+        live_points : int
+            More gives a smoother posterior and a more precise evidence, and
+            takes proportionally longer.
+        dlogz : float
+            Stop when the evidence still to come is estimated to change
+            log(Z) by less than this.
+        seed : int
+            Seed of the random numbers; the same seed gives the same answer.
+        progress : bool
+            Print dynesty's running summary.
+        options
+            Passed on to ``dynesty.NestedSampler``, for example ``sample`` or
+            ``bound``.
+
+        Returns
+        -------
+        Result
+        """
+        import dynesty
+        from .results import Result
+
+        # uniform sampling inside ellipsoids is quickest in few dimensions;
+        # random walks cope better with more, and with curved posteriors
+        settings = dict(sample="unif" if len(self.free) <= 4 else "rwalk",
+                        bound="multi")
+        settings.update(options)
+        rng = np.random.default_rng(seed)
+        sampler = dynesty.NestedSampler(self.log_likelihood, self.prior_transform,
+                                        len(self.free), nlive=live_points,
+                                        rstate=rng, **settings)
+        started = clock.perf_counter()
+        sampler.run_nested(dlogz=dlogz, print_progress=progress)
+        elapsed = clock.perf_counter() - started
+        return Result(self, sampler.results, elapsed=elapsed, seed=seed,
+                      settings=dict(live_points=live_points, dlogz=dlogz,
+                                    **settings))
+
+    def __repr__(self):
+        free = ", ".join(self.free)
+        return (f"Fit({len(self.light_curves)} light curve(s); "
+                f"{len(self.free)} free: {free})")
+
+    def _repr_html_(self):
+        from .display import fit_html
+        return fit_html(self)
