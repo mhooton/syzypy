@@ -23,6 +23,7 @@ dependencies = [
     "scipy>=1.10",
     "matplotlib>=3.7",
     "batman-package>=2.4",
+    "dynesty>=2.1",
     # batman imports distutils, which Python dropped in 3.12; setuptools supplies it
     "setuptools",
 ]
