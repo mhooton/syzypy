@@ -39,6 +39,23 @@ def test_every_figure_draws(result):
         plt.close(figure)
 
 
+def test_noise_plot_labels_are_plain_numbers(result):
+    # over one or two decades matplotlib labels minor ticks in powers of ten
+    # that overlap; the labels should be plain numbers, minor ticks unlabelled
+    figure = result.plot_noise()
+    figure.canvas.draw()
+    for ax in figure.axes:
+        if not ax.get_visible():
+            continue
+        for axis in (ax.xaxis, ax.yaxis):
+            labels = [t.get_text() for t in axis.get_ticklabels() if t.get_text()]
+            assert len(labels) >= 2
+            for text in labels:
+                float(text)
+            assert not any(t.get_text() for t in axis.get_ticklabels(minor=True))
+    plt.close(figure)
+
+
 def test_html(result):
     page = result._repr_html_()
     for text in ("ln Z", "depth", "phase", "Baseline weights", "&#946;"):

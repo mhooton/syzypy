@@ -4,6 +4,7 @@ import math
 
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter
 from scipy.ndimage import gaussian_filter
 
 from .model import Curve
@@ -18,6 +19,20 @@ _COLUMNS = 3
 def _tidy(ax):
     ax.spines[["top", "right"]].set_visible(False)
     ax.tick_params(direction="out", length=3)
+
+
+def _plain_log_axis(axis, low, high):
+    """Label a log axis at 1, 2, 5, 10, ... as plain numbers. Over a decade or
+    two, matplotlib labels the minor ticks too, in powers of ten that run into
+    each other."""
+    decades = range(math.floor(math.log10(low)), math.ceil(math.log10(high)) + 1)
+    for steps in ((1, 2, 5), (1, 1.5, 2, 3, 4, 5, 6, 8)):
+        ticks = [m * 10.0**d for d in decades for m in steps if low <= m * 10.0**d <= high]
+        if len(ticks) >= 2:
+            break
+    axis.set_major_locator(FixedLocator(ticks))
+    axis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:g}"))
+    axis.set_minor_formatter(NullFormatter())
 
 
 def _binned(x, y, y_err, n_bins):
@@ -224,6 +239,8 @@ def plot_noise(result):
         ax.set_title(f"{lc.name}   β = {c.beta:.2f}", loc="left", fontsize="medium")
         ax.set_xlabel("Bin width (minutes)")
         ax.set_ylabel("Scatter (ppm)")
+        _plain_log_axis(ax.xaxis, *ax.get_xlim())
+        _plain_log_axis(ax.yaxis, *ax.get_ylim())
         _tidy(ax)
     for ax in axes.ravel()[len(curves):]:
         ax.set_visible(False)
