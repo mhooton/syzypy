@@ -208,7 +208,11 @@ def result_html(result):
                  + "</details>")
     notes = []
     for name, c in result.curves.items():
-        if c.beta > 1.25:
+        if name in result.beta_applied:
+            notes.append(f"The error bars of <code>{_esc(name)}</code> were "
+                         f"multiplied by β = {result.beta_applied[name]:.2f} "
+                         "before this fit, to allow for correlated noise.")
+        elif c.beta > 1.25:
             notes.append(f"The residuals of <code>{_esc(name)}</code> scatter "
                          f"{c.beta:.2f} times more on 5–30 minute scales than "
                          "white noise would: the noise is correlated, and the "

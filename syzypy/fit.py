@@ -83,6 +83,7 @@ class Fit:
             raise TypeError("light_curves must be LightCurve objects")
         self._check_names()
         given = {str(k): as_prior(v, str(k)) for k, v in dict(priors).items()}
+        self.priors = given
         weights = {k: v for k, v in given.items() if ":" in k}
         params = {k: v for k, v in given.items() if ":" not in k}
         self._check_keys(params)

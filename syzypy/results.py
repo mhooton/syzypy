@@ -56,6 +56,8 @@ class CurveFit:
         self.model = self.baseline * self.astrophysical
         self.residuals = lc.flux - self.model
         self.chi2 = float(np.sum(self.residuals**2 / self.variance))
+        self.log_likelihood = -0.5 * (self.chi2 + float(
+            np.sum(np.log(2.0 * np.pi * self.variance))))
         self.rms_ppm = float(1e6 * np.std(self.residuals / self.baseline))
         self.beta = red_noise_beta(lc.time, self.residuals / self.baseline)
         self.transit, self.eclipse = fit._coverage[lc.name]
@@ -116,7 +118,17 @@ class Result:
         Every parameter at the highest-likelihood sample.
     curves : dict
         For each light curve, the best fit: model, baseline, residuals,
-        chi-squared and the red-noise factor beta.
+        variance of each point, chi-squared, log-likelihood and the red-noise
+        factor beta.
+    bic : float
+        Bayesian information criterion (Schwarz 1978), k ln N - 2 ln L, at the
+        best fit; lower is better. k counts the free parameters and the
+        baseline weights. It uses the likelihood rather than chi-squared
+        because a free ``sigma`` keeps chi-squared close to the number of
+        points whatever the model.
+    beta_applied : dict
+        The factor multiplying each light curve's error bars, if this result
+        came from `refit_with_beta`; otherwise empty.
     """
 
     def __init__(self, fit, results, *, elapsed, seed, settings):
@@ -137,6 +149,11 @@ class Result:
         self._derive(equal)
         self._draw_weights(equal, rng)
         self.curves = {p.lc.name: CurveFit(p, self.best, fit) for p in fit._parts}
+        self.beta_applied = {}
+        fitted = len(fit.free) + sum(len(p.lc.terms) for p in fit._parts)
+        points = sum(p.lc.size for p in fit._parts)
+        self.bic = float(fitted * np.log(points) - 2.0 * sum(
+            c.log_likelihood for c in self.curves.values()))
 
     # -- filling in -----------------------------------------------------------
 
@@ -257,6 +274,8 @@ class Result:
             dof = c.light_curve.size
             lines.append(f"{name}: chi-squared {c.chi2:.1f} for {dof} points, "
                          f"rms {c.rms_ppm:.0f} ppm, beta {c.beta:.2f}")
+        for name, factor in self.beta_applied.items():
+            lines.append(f"{name}: error bars multiplied by beta = {factor:.2f}")
         lines.append(f"{self.n_calls} likelihood calls in {self.elapsed:.1f} s")
         return "\n".join(lines)
 
@@ -266,6 +285,46 @@ class Result:
     def _repr_html_(self):
         from .display import result_html
         return result_html(self)
+
+    def refit_with_beta(self, **options):
+        """Fit again with every error bar multiplied by beta, a simple way to
+        allow for correlated noise (Winn et al. 2008).
+
+        Each point's error bar becomes beta times its whole noise in this fit,
+        the extra noise ``sigma`` included, and ``sigma`` is then fixed at
+        zero: left free, it would shrink to cancel the change. A light curve
+        whose beta is below 1 keeps its noise as it is. The number of live
+        points, the stopping rule and the seed are those of this fit unless
+        given in ``options``, which go to `Fit.run`.
+
+        The evidence and BIC of the new result can't be compared with this
+        one's, because the error bars differ.
+        """
+        from .data import LightCurve
+        from .fit import Fit
+        if self.beta_applied:
+            raise ValueError("this fit's error bars have already been "
+                             "multiplied by beta")
+        factors, light_curves = {}, []
+        for name, c in self.curves.items():
+            if not np.isfinite(c.beta):
+                raise ValueError(f"beta can't be measured for light curve "
+                                 f"'{name}': it has too few points, or they "
+                                 "are too far apart")
+            factors[name] = max(1.0, c.beta)
+            lc = c.light_curve
+            light_curves.append(LightCurve(
+                lc.time, lc.flux, factors[name] * np.sqrt(c.variance),
+                name=lc.name, band=lc.band, regressors=lc.regressors,
+                time_order=lc.time_order))
+        priors = {k: p for k, p in self.fit.priors.items()
+                  if k != "sigma" and not k.startswith("sigma_")}
+        priors["sigma"] = 0.0
+        options = {"live_points": self.settings["live_points"],
+                   "dlogz": self.settings["dlogz"], "seed": self.seed, **options}
+        result = Fit(light_curves, priors).run(**options)
+        result.beta_applied = factors
+        return result
 
     def to_csv(self, path):
         """Write the posterior samples, one column per quantity, in the fit's
