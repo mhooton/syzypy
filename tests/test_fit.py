@@ -1,9 +1,10 @@
 import numpy as np
 import pytest
-from scipy import integrate
+from scipy import integrate, optimize
 
 from syzypy import (PLANET, Fit, LightCurve, LogUniform, Normal, TruncNormal,
-                    Uniform, simulated_eclipse, simulated_light_curve)
+                    Uniform, light_curve_model, simulated_eclipse,
+                    simulated_light_curve)
 from syzypy.likelihood import baseline_loglike
 
 
@@ -126,6 +127,63 @@ def test_transit_shape_is_recovered():
         samples = result.samples[key]
         assert abs(np.median(samples) - PLANET[key]) < 3 * samples.std(), key
     assert {"inc", "t14", "rho_star"} <= set(result.samples)
+
+
+def test_bic_matches_a_direct_maximisation():
+    """k ln N - 2 ln L, with the likelihood maximised by a separate optimiser
+    and the baseline by least squares."""
+    lc, truth = simulated_eclipse(seed=4)
+    result = Fit(lc, eclipse_priors(truth)).run(live_points=200)
+    planet = {k: truth[k] for k in PLANET}
+
+    def minus_two_log_like(p):
+        model = light_curve_model(lc.time, depth=p[0] * 1e-3, **planet)
+        noise = np.sqrt(lc.flux_err**2 + (p[1] * 1e-3) ** 2)
+        design = lc.matrix * model[:, None] / noise[:, None]
+        weights, *_ = np.linalg.lstsq(design, lc.flux / noise, rcond=None)
+        return np.sum((lc.flux / noise - design @ weights) ** 2
+                      + np.log(2.0 * np.pi * noise**2))
+    best = min((optimize.minimize(minus_two_log_like, [1.0, s], method="Nelder-Mead")
+                for s in (0.05, 0.5)), key=lambda r: r.fun)
+    k = 2 + len(lc.terms)
+    assert result.bic == pytest.approx(best.fun + k * np.log(lc.size), abs=0.3)
+
+
+def correlated_night(seed=2):
+    """A simulated eclipse with noise that wanders over about 20 minutes."""
+    lc, truth = simulated_eclipse(seed=seed, noise=800e-6)
+    rng = np.random.default_rng(seed)
+    wander = np.convolve(rng.normal(size=lc.size + 14), np.ones(15), "valid")
+    flux = lc.flux * (1.0 + 500e-6 * wander / wander.std())
+    return LightCurve(lc.time, flux, lc.flux_err, name=lc.name, band=lc.band,
+                      regressors=lc.regressors, time_order=1), truth
+
+
+def test_refit_with_beta_widens_the_uncertainties():
+    lc, truth = correlated_night()
+    first = Fit(lc, eclipse_priors(truth)).run(live_points=200)
+    beta = first.curves[lc.name].beta
+    assert beta > 1.3
+    second = first.refit_with_beta()
+    assert second.beta_applied == {lc.name: beta}
+    assert second.fit.free == ["depth"]
+    a, b = first.samples["depth"], second.samples["depth"]
+    assert b.std() / a.std() == pytest.approx(beta, rel=0.12)
+    assert abs(np.median(b) - np.median(a)) < 0.3 * a.std()
+    assert "multiplied by beta" in second.summary()
+    assert "were multiplied by" in second._repr_html_()
+    with pytest.raises(ValueError, match="already been multiplied"):
+        second.refit_with_beta()
+
+
+def test_refit_never_shrinks_the_error_bars():
+    lc, truth = simulated_eclipse(seed=1)
+    first = Fit(lc, eclipse_priors(truth)).run(live_points=100)
+    first.curves[lc.name].beta = 0.8
+    second = first.refit_with_beta()
+    assert second.beta_applied == {lc.name: 1.0}
+    np.testing.assert_allclose(second.fit.light_curves[0].flux_err,
+                               np.sqrt(first.curves[lc.name].variance))
 
 
 def test_results_can_be_read_and_saved(tmp_path):

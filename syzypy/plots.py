@@ -236,7 +236,7 @@ def plot_noise(result):
                   label="Residuals")
         ax.loglog(widths, expected, "--", lw=1.2, color=_MODEL,
                   label="White noise")
-        ax.set_title(f"{lc.name}   β = {c.beta:.2f}", loc="left", fontsize="medium")
+        ax.set_title(lc.name, loc="left", fontsize="medium")
         ax.set_xlabel("Bin width (minutes)")
         ax.set_ylabel("Scatter (ppm)")
         _plain_log_axis(ax.xaxis, *ax.get_xlim())

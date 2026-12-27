@@ -58,6 +58,22 @@ def test_noise_plot_labels_are_plain_numbers(result):
 
 def test_html(result):
     page = result._repr_html_()
-    for text in ("ln Z", "depth", "phase", "Baseline weights", "&#946;"):
+    for text in ("ln Z", "depth", "phase", "Baseline weights"):
         assert text in page
     assert "transit and eclipse" in result.fit._repr_html_()
+
+
+def test_beta_is_left_for_the_user_to_ask_for(result):
+    """It is in ``result.curves``, but not in the tables or the figures. High
+    values still bring a warning, in words."""
+    figure = result.plot_noise()
+    titles = [ax.get_title(loc="left") for ax in figure.axes]
+    plt.close(figure)
+    assert "night1" in titles
+    for text in (result._repr_html_(), result.summary(), *titles):
+        assert "&#946;" not in text and "β" not in text and "beta" not in text
+    curve = result.curves["night1"]
+    before, curve.beta = curve.beta, 1.6
+    page = result._repr_html_()
+    curve.beta = before
+    assert "correlated in time" in page and "1.60" not in page

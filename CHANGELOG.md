@@ -17,6 +17,8 @@
   reported afterwards.
 - Notebook tables for light curves, fits and results; plots of the data, the
   fit, the posterior and binned residuals; the red-noise factor β.
+- The Bayesian information criterion (`result.bic`), and a second fit with the
+  error bars multiplied by β (`result.refit_with_beta()`).
 - Replaces `fit_eclipse`, its grid in depth, and `eclipse_flux`.
 
 ## 0.0.1 (unreleased)
