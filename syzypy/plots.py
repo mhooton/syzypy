@@ -10,9 +10,10 @@ from scipy.ndimage import gaussian_filter
 from .model import Curve
 from .results import binned_scatter
 
-__all__ = ["plot_light_curve", "plot_fit", "plot_corner", "plot_noise"]
+__all__ = ["plot_light_curve", "plot_fit", "plot_trace", "plot_corner",
+           "plot_noise"]
 
-_POINTS, _BINS, _MODEL = "0.72", "0.15", "#2a78d6"
+_POINTS, _BINS, _MODEL, _PRIOR = "0.72", "0.15", "#2a78d6", "#d9730d"
 _COLUMNS = 3
 
 
@@ -156,9 +157,109 @@ def _label(result, key):
     return key + (f"\n({unit})" if unit else "")
 
 
+def _prior(result, key):
+    """The prior on a free parameter or a baseline weight; None for a derived
+    quantity, which has no prior of its own."""
+    fit = result.fit
+    if key in fit.free:
+        return fit.entries[key].prior
+    for lc in fit.light_curves:
+        if key.startswith(f"{lc.name}:"):
+            return fit.weight_priors(lc)[key[len(lc.name) + 1:]]
+    return None
+
+
+def _prior_curve(prior, scale, log=False):
+    """Points along a prior and its density there, per display unit (or per
+    factor of ten), from the slope of its cumulative probability."""
+    u = np.linspace(5e-4, 1.0 - 5e-4, 2001)
+    x = scale * np.array([prior.transform(q) for q in u])
+    density = np.gradient(u, np.log10(x) if log else x)
+    x = np.concatenate([x[:1], x, x[-1:]])      # drop to zero at each end
+    return x, np.concatenate([[0.0], density, [0.0]])
+
+
+def plot_trace(result, keys=None):
+    """How the sampler closed in on the answer, and what it learned.
+
+    Left: every point the sampler visited, from the whole prior (on the left)
+    to the best fit (on the right). The axis is -ln X, where X is the fraction
+    of the prior still being searched. Darker points carry more weight in the
+    posterior. The top panel shows how much of the evidence has been collected;
+    the run stops once almost none is left. Right: the posterior against the
+    prior. Values in display units (ppm, minutes, ...).
+    """
+    keys = list(keys) if keys is not None else list(result.fit.free)
+    unknown = [k for k in keys if k not in result.fit.free]
+    if unknown:
+        raise ValueError(f"only sampled parameters have a trace, not {unknown}; "
+                         f"they are {list(result.fit.free)}")
+    run = result.dynesty_results
+    depth = -np.asarray(run.logvol)
+    weight = np.exp(run.logwt - run.logz[-1])
+    shade = weight / weight.max()
+    order = np.argsort(shade)
+    n = len(keys)
+    fig, axes = plt.subplots(n + 1, 2, figsize=(8.5, 1.2 + 1.5 * n),
+                             squeeze=False, layout="constrained",
+                             width_ratios=[2.2, 1], height_ratios=[0.8] + [1] * n)
+    top = axes[0, 0]
+    top.fill_between(depth, np.exp(run.logz - run.logz[-1]), color=_MODEL, alpha=0.25, lw=0)
+    top.plot(depth, np.exp(run.logz - run.logz[-1]), color=_MODEL, lw=1.2)
+    top.set_ylim(0, 1.05)
+    top.set_ylabel("Evidence\ncollected", fontsize="small")
+    for row, key in enumerate(keys, start=1):
+        trace, marginal = axes[row]
+        scale = result._scale(key)[0]
+        prior = _prior(result, key)
+        visited = scale * run.samples[:, result.fit.free.index(key)]
+        posterior = scale * result.samples[key]
+        log = type(prior).__name__ == "LogUniform"
+        x, density = _prior_curve(prior, scale, log)
+        shift = 0.0
+        if not log and abs(np.median(posterior)) > 1e5:      # a date: count from a whole day
+            shift = math.floor(x.min())
+        trace.scatter(depth[order], visited[order] - shift, c=shade[order], s=3,
+                      cmap="Blues", vmin=-0.35, vmax=1.0, lw=0, rasterized=True)
+        low, high = min(x.min(), visited.min()), max(x.max(), visited.max())
+        if log:
+            bins = np.geomspace(low, high, 61)
+            trace.set_yscale("log"), marginal.set_xscale("log")
+            heights = np.histogram(posterior, bins)[0] / posterior.size / np.diff(np.log10(bins))
+        else:
+            bins = np.linspace(low, high, 61)
+            if np.std(posterior) < 2.0 * (bins[1] - bins[0]):      # narrow: finer steps
+                bins = np.linspace(low, high, min(3001, int(3 * (high - low) / np.std(posterior)) + 2))
+            heights = np.histogram(posterior, bins)[0] / posterior.size / np.diff(bins)
+        marginal.stairs(heights, bins - shift, color=_MODEL, fill=True, alpha=0.35)
+        marginal.stairs(heights, bins - shift, color=_MODEL, lw=1.2, label="Posterior")
+        marginal.plot(x - shift, density, color=_PRIOR, lw=1.4, label="Prior")
+        marginal.set_ylim(0, 1.08 * max(heights.max(), density.max()))
+        marginal.set_yticks([])
+        marginal.spines["left"].set_visible(False)
+        name = _label(result, key)
+        if shift:
+            name = f"{key} − {shift:.0f}"
+        trace.set_ylabel(name, fontsize="small")
+        marginal.set_xlabel(name.replace("\n", " "), fontsize="small")
+    for ax in axes[:, 0]:
+        ax.set_xlim(0, depth.max())
+        ax.label_outer(remove_inner_ticks=False)
+    axes[-1, 0].set_xlabel("−ln X   (whole prior → best fit)", fontsize="small")
+    for ax in axes.ravel():
+        _tidy(ax)
+        ax.tick_params(labelsize="x-small")
+    for ax in axes[1:, 1]:
+        ax.spines["left"].set_visible(False)
+    axes[0, 1].axis("off")
+    axes[0, 1].legend(*axes[1, 1].get_legend_handles_labels(), frameon=False,
+                      loc="center", fontsize="small")
+    return fig
+
+
 def plot_corner(result, keys=None):
-    """Posterior of each parameter on the diagonal, pairs below it. Values in
-    display units (ppm, minutes, ...)."""
+    """Posterior of each parameter on the diagonal, with its prior in orange,
+    and pairs below. Values in display units (ppm, minutes, ...)."""
     from .display import format_value
     keys = list(keys) if keys is not None else list(result.fit.free)
     data = [result.samples[k] * result._scale(k)[0] for k in keys]
@@ -175,7 +276,15 @@ def plot_corner(result, keys=None):
                 continue
             _tidy(ax)
             if i == j:
-                ax.hist(data[i], bins=40, histtype="step", color=_BINS, lw=1.2)
+                counts, edges, _ = ax.hist(data[i], bins=40, histtype="step",
+                                           density=True, color=_BINS, lw=1.2)
+                prior = _prior(result, keys[i])
+                if prior is not None:
+                    limits = ax.get_xlim()
+                    ax.plot(*_prior_curve(prior, result._scale(keys[i])[0]),
+                            color=_PRIOR, lw=1.2)
+                    ax.set_xlim(limits)
+                    ax.set_ylim(0, 1.15 * counts.max())
                 for x, style in ((low, "--"), (mid, "-"), (high, "--")):
                     ax.axvline(x, color=_MODEL, lw=1, ls=style)
                 ax.set_yticks([])

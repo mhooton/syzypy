@@ -136,8 +136,11 @@ evidence, ln Z, which is what to compare when choosing between baselines.
 - `result.curves`: for each light curve, the best fit, residuals,
   chi-squared and β, the factor by which binned residuals exceed white noise
   on 5 to 30 minute scales (Winn et al. 2008);
-- `result.plot()`, `result.plot_corner()`, `result.plot_noise()`, and
-  `result.to_csv(path)`.
+- `result.plot()`, the data and the fit; `result.plot_trace()`, the sampler's
+  path from the prior to the posterior; `result.plot_corner()`, pairs of
+  parameters; `result.plot_noise()`, binned residuals; and
+  `result.to_csv(path)`. The trace and corner plots draw each prior over its
+  posterior.
 
 ## Correlated noise
 
