@@ -197,9 +197,9 @@ def result_html(result):
     for name, c in result.curves.items():
         when = (f"{c.eclipse_time:.5f}" if c.eclipse_time is not None else "—")
         rows.append([f"<code>{_esc(name)}</code>", str(c.light_curve.size),
-                     f"{c.chi2:.1f}", f"{c.rms_ppm:.0f}", f"{c.beta:.2f}", when])
+                     f"{c.chi2:.1f}", f"{c.rms_ppm:.0f}", when])
     parts += [_title("Best fit, per light curve"),
-              _table(["Light curve", "Points", "χ²", "rms (ppm)", "β",
+              _table(["Light curve", "Points", "χ²", "rms (ppm)",
                       "Mid-eclipse (BJD_TDB)"], rows)]
     parts.append(f"<details><summary style='cursor:pointer;font-weight:600'>"
                  f"Baseline weights</summary>"
@@ -213,14 +213,11 @@ def result_html(result):
                          f"multiplied by β = {result.beta_applied[name]:.2f} "
                          "before this fit, to allow for correlated noise.")
         elif c.beta > 1.25:
-            notes.append(f"The residuals of <code>{_esc(name)}</code> scatter "
-                         f"{c.beta:.2f} times more on 5–30 minute scales than "
-                         "white noise would: the noise is correlated, and the "
-                         "uncertainties above are probably too small. "
+            notes.append(f"The residuals of <code>{_esc(name)}</code> are "
+                         "correlated in time, so the uncertainties above are "
+                         "probably too small. "
                          "<code>result.plot_noise()</code> shows it.")
-    notes.append("β compares binned residuals with white noise (Winn et al. "
-                 "2008); about 1 means no correlated noise. ln Z compares models "
-                 "of the same data.")
+    notes.append("ln Z compares models of the same data.")
     parts += [f"<div style='{_NOTE}{_QUIET if i == len(notes) - 1 else ''}'>{n}</div>"
               for i, n in enumerate(notes)]
     parts.append("</div>")

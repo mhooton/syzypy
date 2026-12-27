@@ -42,7 +42,7 @@ Fitted:
   sigma_night1  14 +70 / −12 ppm
 ...
 ln Z = 1702.76 ± 0.09
-night1: chi-squared 267.5 for 320 points, rms 1098 ppm, beta 0.76
+night1: chi-squared 267.5 for 320 points, rms 1098 ppm
 22438 likelihood calls in 2.5 s
 ```
 

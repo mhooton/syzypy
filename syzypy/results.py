@@ -273,7 +273,7 @@ class Result:
         for name, c in self.curves.items():
             dof = c.light_curve.size
             lines.append(f"{name}: chi-squared {c.chi2:.1f} for {dof} points, "
-                         f"rms {c.rms_ppm:.0f} ppm, beta {c.beta:.2f}")
+                         f"rms {c.rms_ppm:.0f} ppm")
         for name, factor in self.beta_applied.items():
             lines.append(f"{name}: error bars multiplied by beta = {factor:.2f}")
         lines.append(f"{self.n_calls} likelihood calls in {self.elapsed:.1f} s")
