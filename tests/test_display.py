@@ -4,8 +4,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 
-from syzypy import PLANET, Fit, Uniform, simulated_eclipse, simulated_light_curve
+from syzypy import (PLANET, Fit, LogUniform, Normal, TruncNormal, Uniform,
+                    simulated_eclipse, simulated_light_curve)
 from syzypy.display import format_value
+from syzypy.plots import _prior_curve
 
 
 @pytest.mark.parametrize("value, plus, minus, text", [
@@ -32,7 +34,11 @@ def result():
 
 
 def test_every_figure_draws(result):
-    for figure in (result.plot(), result.plot_corner(), result.plot_noise(),
+    for figure in (result.plot(), result.plot_trace(), result.plot_corner(),
+                   result.plot_corner(["depth", "night0:airmass", "t_eclipse_night0"]
+                                      if "t_eclipse_night0" in result.samples
+                                      else ["depth", "night0:airmass"]),
+                   result.plot_noise(),
                    result.fit.light_curves[0].plot()):
         assert figure.axes
         figure.canvas.draw()
@@ -77,3 +83,21 @@ def test_beta_is_left_for_the_user_to_ask_for(result):
     page = result._repr_html_()
     curve.beta = before
     assert "correlated in time" in page and "1.60" not in page
+
+
+@pytest.mark.parametrize("prior", [
+    Uniform(-1.0, 3.0), Normal(2.0, 0.5), TruncNormal(0.1, 0.4, 0.0, 1.0),
+    LogUniform(1e-6, 1e-2)])
+def test_prior_curve_is_the_prior_density(prior):
+    log = isinstance(prior, LogUniform)
+    x, density = _prior_curve(prior, 1.0, log)
+    assert np.trapezoid(density, np.log10(x) if log else x) == pytest.approx(1.0, abs=0.01)
+    if isinstance(prior, Uniform):
+        assert density[1:-1] == pytest.approx(0.25)
+    if isinstance(prior, Normal):
+        assert density.max() == pytest.approx(1 / (0.5 * np.sqrt(2 * np.pi)), rel=1e-3)
+
+
+def test_trace_refuses_what_was_not_sampled(result):
+    with pytest.raises(ValueError, match="night0:airmass"):
+        result.plot_trace(["night0:airmass"])

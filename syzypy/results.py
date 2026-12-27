@@ -340,8 +340,15 @@ class Result:
         from .plots import plot_fit
         return plot_fit(self, n_bins=n_bins)
 
+    def plot_trace(self, keys=None):
+        """The sampler's path from the whole prior to the best fit, and each
+        posterior against its prior, for the sampled parameters (or ``keys``)."""
+        from .plots import plot_trace
+        return plot_trace(self, keys)
+
     def plot_corner(self, keys=None):
-        """Pairwise posterior of the fitted parameters (or of ``keys``)."""
+        """Pairwise posterior of the fitted parameters (or of ``keys``), with
+        each prior in orange."""
         from .plots import plot_corner
         return plot_corner(self, keys)
 

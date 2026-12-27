@@ -19,6 +19,7 @@
   fit, the posterior and binned residuals; the red-noise factor β.
 - The Bayesian information criterion (`result.bic`), and a second fit with the
   error bars multiplied by β (`result.refit_with_beta()`).
+- A trace plot (`result.plot_trace()`), and priors drawn on the corner plot.
 - Replaces `fit_eclipse`, its grid in depth, and `eclipse_flux`.
 
 ## 0.0.1 (unreleased)
